@@ -24,7 +24,32 @@ const {
   ListObjectsV2Command,
 } = require("@aws-sdk/client-s3");
 const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
+const bcrypt      = require("bcryptjs");
+const crypto      = require("crypto");
 require("dotenv").config();
+
+// ═══════════════════════════════════════
+//  CONTRASEÑAS — bcrypt
+//  Las contraseñas nuevas se guardan encriptadas. Las viejas (texto plano)
+//  siguen funcionando y se convierten solas la próxima vez que el cliente
+//  inicia sesión.
+// ═══════════════════════════════════════
+const BCRYPT_ROUNDS = 10;
+const esHashBcrypt = (v) => typeof v === "string" && /^\$2[aby]\$\d{2}\$/.test(v);
+
+function hashPassword(plana) {
+  return bcrypt.hash(String(plana), BCRYPT_ROUNDS);
+}
+
+/** Devuelve { ok, migrar }. migrar=true si estaba en texto plano y hay que encriptarla. */
+async function verificarPassword(guardada, ingresada) {
+  if (typeof guardada !== "string" || typeof ingresada !== "string") return { ok:false, migrar:false };
+  if (esHashBcrypt(guardada)) return { ok: await bcrypt.compare(ingresada, guardada), migrar:false };
+  // Contraseña vieja en texto plano: comparar en tiempo constante y pedir migración si coincide
+  const a = Buffer.from(guardada), b = Buffer.from(ingresada);
+  const ok = a.length === b.length && crypto.timingSafeEqual(a, b);
+  return { ok, migrar: ok };
+}
 
 // ════════════════════════════════════════════════════
 //  TELEGRAM BOTS
@@ -547,7 +572,7 @@ app.post("/notificar-masivo", notifs, async (req, res) => {
 // ─── POST /login — autenticación de usuario ─────────
 app.post("/login", auth, async (req, res) => {
   const { usuario, password, fcmToken } = req.body;
-  if (!usuario || !password) {
+  if (!usuario || !password || typeof usuario !== "string" || typeof password !== "string") {
     return res.status(400).json({ error: "Usuario y contraseña requeridos" });
   }
 
@@ -565,9 +590,16 @@ app.post("/login", auth, async (req, res) => {
 
     const data = docSnap.data();
 
-    // Verificar contraseña (en producción usar bcrypt)
-    if (data.password !== password) {
+    // Verificar contraseña (bcrypt; acepta las viejas en texto plano y las migra)
+    const chk = await verificarPassword(data.password, password);
+    if (!chk.ok) {
       return res.status(401).json({ error: "Contraseña incorrecta" });
+    }
+    if (chk.migrar) {
+      try {
+        await docSnap.ref.update({ password: await hashPassword(password) });
+        console.log(`[Login] ${usuario} → contraseña migrada a bcrypt`);
+      } catch(e) { console.warn("[Login] No se pudo migrar la contraseña:", e.message); }
     }
 
     // Actualizar token FCM si cambió de dispositivo
@@ -576,9 +608,11 @@ app.post("/login", auth, async (req, res) => {
     }
 
     console.log(`[Login] ${usuario} → OK`);
+    // Nunca devolver la contraseña (ni encriptada) al navegador
+    const { password: _pw, ...datosPublicos } = data;
     res.json({
       success: true,
-      usuario: { id: docSnap.id, ...data },
+      usuario: { id: docSnap.id, ...datosPublicos },
     });
 
   } catch(e) { handleError(res, e, "login"); }
@@ -727,7 +761,7 @@ app.post("/registro", async (req, res) => {
   const { nroCliente, nombre, dni, usuario, celular,
           direccion, password, fcmToken } = req.body;
 
-  if (!nombre || !dni || !usuario || !celular || !password) {
+  if (!nombre || !dni || !usuario || !celular || !password || typeof password !== "string") {
     return res.status(400).json({ error: "Faltan campos requeridos" });
   }
 
@@ -747,7 +781,7 @@ app.post("/registro", async (req, res) => {
       usuario,
       celular,
       direccion:      direccion || "",
-      password,
+      password:       await hashPassword(password),
       fcmToken:       fcmToken || "no-token",
       estado:         "pendiente",
       creadoEn:       admin.firestore.FieldValue.serverTimestamp(),
@@ -938,7 +972,7 @@ app.post("/usuarios/:id/reset-password", async (req, res) => {
     const { nombre = "Cliente", telegramChatId } = snap.data();
     const chars = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
     const tempPass = Array.from({length:8}, () => chars[Math.floor(Math.random()*chars.length)]).join("");
-    await db.collection("usuarios").doc(id).update({ password: tempPass, passwordTemp: true, passwordResetEn: admin.firestore.FieldValue.serverTimestamp() });
+    await db.collection("usuarios").doc(id).update({ password: await hashPassword(tempPass), passwordTemp: true, passwordResetEn: admin.firestore.FieldValue.serverTimestamp() });
     if (telegramChatId) {
       await telegramCliente(telegramChatId, `🔑 <b>Nueva contraseña temporal</b>\n\nHola <b>${nombre.split(" ")[0]}</b>, tu contraseña fue reseteada.\n\n🔐 Contraseña temporal: <code>${tempPass}</code>\n\nCambiala cuando puedas desde tu perfil.`);
     }
@@ -951,7 +985,7 @@ app.post("/usuarios/:id/cambiar-password", async (req, res) => {
   const { id } = req.params;
   const { passwordNueva } = req.body;
 
-  if (!passwordNueva || passwordNueva.length < 6) {
+  if (!passwordNueva || typeof passwordNueva !== "string" || passwordNueva.length < 6) {
     return res.status(400).json({ error: "La contraseña debe tener al menos 6 caracteres" });
   }
 
@@ -969,7 +1003,7 @@ app.post("/usuarios/:id/cambiar-password", async (req, res) => {
     }
 
     await snap.ref.update({
-      password: passwordNueva,
+      password: await hashPassword(passwordNueva),
       passwordTemp: false,
       passwordCambiadaEn: admin.firestore.FieldValue.serverTimestamp(),
     });
