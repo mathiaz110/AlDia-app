@@ -3,9 +3,9 @@
 //  Service Worker: cache + offline + install prompt
 // ═══════════════════════════════════════════════════
 
-const CACHE_NAME    = "aldia-v1.0.19";
-const CACHE_STATIC  = "aldia-static-v1.0.19";
-const CACHE_DYNAMIC = "aldia-dynamic-v1.0.19";
+const CACHE_NAME    = "aldia-v1.0.27";
+const CACHE_STATIC  = "aldia-static-v1.0.27";
+const CACHE_DYNAMIC = "aldia-dynamic-v1.0.27";
 
 // Recursos que se cachean al instalar (shell de la app)
 const STATIC_ASSETS = [
@@ -42,14 +42,14 @@ const NEVER_CACHE = [
 //  INSTALL — pre-cachear shell de la app
 // ════════════════════════════════════════════════════
 self.addEventListener("install", event => {
-  console.log("[SW] Instalando v1.0.19...");
+  console.log("[SW] Instalando v1.0.27...");
   event.waitUntil(
     caches.open(CACHE_STATIC)
       .then(cache => cache.addAll(
         STATIC_ASSETS.map(url => new Request(url, { cache: "reload" }))
       ))
       .then(() => {
-        console.log("[SW] v1.0.19 instalado");
+        console.log("[SW] v1.0.27 instalado");
         return self.skipWaiting(); // activa inmediatamente sin esperar recarga
       })
       .catch(err => console.warn("[SW] Error en install:", err))
@@ -60,7 +60,7 @@ self.addEventListener("install", event => {
 //  ACTIVATE — limpiar caches viejas
 // ════════════════════════════════════════════════════
 self.addEventListener("activate", event => {
-  console.log("[SW] Activando v1.0.19...");
+  console.log("[SW] Activando v1.0.27...");
   event.waitUntil(
     caches.keys()
       .then(keys => Promise.all(
@@ -101,6 +101,14 @@ self.addEventListener("fetch", event => {
       request.url.endsWith(".html") ||
       request.url.endsWith("/")) {
     event.respondWith(networkFirstWithOfflineFallback(request));
+    return;
+  }
+
+  // JS y CSS propios — Network First: siempre la versión más nueva (revalidando con el
+  // servidor). La copia guardada es solo respaldo sin conexión. Así una actualización
+  // llega sola, sin depender de acordarse de subir el número ?v= a mano.
+  if (url.origin === self.location.origin && /\.(js|css)$/.test(url.pathname)) {
+    event.respondWith(networkFirst(request, true));
     return;
   }
 
@@ -147,16 +155,17 @@ async function cacheFirst(request) {
 }
 
 // ── Network First: va a la red, si falla usa caché ──────
-async function networkFirst(request) {
+async function networkFirst(request, revalidar = false) {
   try {
-    const response = await fetch(request);
+    // revalidar=true: pregunta al servidor si cambió (ETag) en vez de usar la copia del navegador
+    const response = await fetch(request, revalidar ? { cache: "no-cache" } : undefined);
     if (response && response.status === 200) {
       const cache = await caches.open(CACHE_DYNAMIC);
       cache.put(request, response.clone());
     }
     return response;
   } catch {
-    const cached = await caches.match(request);
+    const cached = await caches.match(request) || await caches.match(request, { ignoreSearch: true });
     return cached || new Response("Sin conexión", { status: 503 });
   }
 }
